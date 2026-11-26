@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# data a modely (dataset nahrajeme zvlášť, váhy jako GitHub Release)
+data/
+datasets/
+runs/
+*.pth
+*.pt
+*.onnx
+*.engine
+*.trt
+
+# systém / editory
+.DS_Store
+.vscode/
+.idea/
+.ipynb_checkpoints/
