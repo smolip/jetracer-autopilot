@@ -7,7 +7,8 @@ osvětlení ani na tmavších okrajích obrazu. Z tmavých oblastí se vybere ta
 sahá až dolů pod auto a je nejblíž místu, kde byla čára minule (stíny a předměty
 v dálce dolů nesahají). Pak se spočítá její střed v několika vodorovných pásech.
 
-Místo kontrastu může polohy čáry v pásech předpovídat neuronová síť (line_ai.py).
+Místo kontrastu může polohy čáry v pásech předpovídat neuronová síť LineNet
+(linenet.py), která navíc hlásí překážku na trase – pak auto zastaví.
 Odchylka středu čáry od středu obrazu jde do PD regulátoru, který natáčí kola tak,
 aby čára byla uprostřed.
 """
@@ -16,10 +17,8 @@ import time
 import cv2
 import numpy as np
 
-# Pásy, ve kterých se hledá čára: (horní okraj, dolní okraj) jako podíl výšky obrazu, váha.
-# Bližší pás (dole) má větší váhu, vzdálenější pomáhá předvídat zatáčku.
-BANDS = [(0.35, 0.48, 0.10), (0.48, 0.61, 0.15), (0.61, 0.74, 0.20),
-         (0.74, 0.87, 0.25), (0.87, 0.99, 0.30)]
+from linenet_spec import BANDS  # pásy, ve kterých se hledá čára (společné se sítí)
+
 LOST_HOLD_S = 0.25  # jak dlouho po ztrátě čáry ještě jet podle posledního řízení
 # Hledání ztracené čáry: couvnout s koly natočenými od čáry (příď se tím stočí k ní),
 # pak jet pomalu dopředu s plným rejdem směrem, kde byla čára naposledy.
@@ -31,6 +30,9 @@ DERIV_SMOOTH = 0.3  # vyhlazení derivace (0..1, menší = hladší)
 BG_KERNEL = (61, 1)  # šířka okolí (zmenšené px) – čára musí být užší
 MIN_AREA = 0.0015    # nejmenší plocha čáry (podíl oblasti hledání)
 REACH_BOTTOM = 0.6   # čára musí sahat aspoň do 60 % výšky oblasti hledání (blízko auta)
+BLOCKED_ON = 0.6     # pravděpodobnost překážky, od které auto zastaví…
+BLOCKED_OFF = 0.4    # …a pod kterou se zase rozjede (hystereze proti cukání)
+BLOCKED_FRAMES = 2   # kolik snímků po sobě musí překážku hlásit
 
 
 class LineFollower:
@@ -42,9 +44,14 @@ class LineFollower:
         self.contrast = 40  # o kolik musí být čára tmavší než okolí (jas 0-255)
         self.invert = False
         self.use_ai = False
-        self.ai = None  # line_ai.AIDetector, nastaví server
+        self.stop_obstacle = True
+        self.ai = None  # linenet.LineNet, nastaví server
+        self.blocked_p = None  # pravděpodobnost překážky z AI (None = neznámá)
+        self.blocked = False
+        self.blocked_count = 0
         self.detector = "kontrast"  # čím se čára skutečně hledala v posledním snímku
         self.contrast_xs = None  # poslední výsledek detekce podle kontrastu (popisky pro AI data)
+        self.last_xs = None  # poslední polohy čáry v pásech (z kontrastu nebo AI)
         # stav
         self.prev_error = 0.0
         self.prev_t = None
@@ -69,8 +76,10 @@ class LineFollower:
         self.found = False
         self.line_x = None  # kde byla čára minule (dole, zmenšené px)
         self.last_dir = 0   # kam čára naposledy utíkala: -1 vlevo, +1 vpravo
-        self.mode = "sleduje"  # sleduje / drzi / couva / hleda / stoji
+        self.mode = "sleduje"  # sleduje / drzi / couva / hleda / stoji / prekazka
         self.mode_t = 0.0
+        self.blocked = False
+        self.blocked_count = 0
 
     def set_params(self, p):
         self.speed = max(0.0, min(0.6, float(p.get("speed", self.speed))))
@@ -79,6 +88,7 @@ class LineFollower:
         self.contrast = int(max(5, min(150, float(p.get("contrast", self.contrast)))))
         self.invert = bool(p.get("invert", self.invert))
         self.use_ai = bool(p.get("ai", self.use_ai))
+        self.stop_obstacle = bool(p.get("stop_obstacle", self.stop_obstacle))
 
     def detect_contrast(self, frame):
         """Detekce podle kontrastu. Vrací (polohy čáry v pásech -1..1 nebo None, maska).
@@ -126,16 +136,18 @@ class LineFollower:
     def detect(self, frame):
         """Vrací (odchylka -1..1 nebo None, maska nebo None, body (x, y) v plném obraze)."""
         mask = None
+        if self.use_ai and self.ai is not None:
+            self.ai.ensure_loaded()  # přenačte model, když se na stránce Trénink změnil
         if self.use_ai and self.ai is not None and self.ai.ready():
-            xs = self.ai.predict(frame)
+            xs, _, self.blocked_p = self.ai.predict(frame)
             self.detector = "ai"
         else:
-            if self.use_ai and self.ai is not None:
-                self.ai.ensure_loaded()  # než se model načte, jede se podle kontrastu
+            self.blocked_p = None
             xs, mask = self.detect_contrast(frame)
             self.contrast_xs = xs
             self.detector = "kontrast"
 
+        self.last_xs = xs
         h, w = frame.shape[:2]
         points = []
         total_w = 0.0
@@ -160,6 +172,7 @@ class LineFollower:
         """Zpracuje snímek, spočítá řízení a plyn, vrátí snímek s vyznačenou detekcí."""
         now = time.time()
         error, mask, points = self.detect(frame)
+        self._update_blocked()
 
         if error is not None:
             self.found = True
@@ -185,12 +198,26 @@ class LineFollower:
             self.deriv = 0.0
             self._recover(now)
 
+        if self.blocked and self.stop_obstacle:
+            self.throttle = 0.0
+            self.mode = "prekazka"
         return self._draw(frame, mask, points)
+
+    def _update_blocked(self):
+        p = self.blocked_p
+        if p is None:
+            self.blocked, self.blocked_count = False, 0
+            return
+        if not self.blocked:
+            self.blocked_count = self.blocked_count + 1 if p > BLOCKED_ON else 0
+            self.blocked = self.blocked_count >= BLOCKED_FRAMES
+        elif p < BLOCKED_OFF:
+            self.blocked, self.blocked_count = False, 0
 
     def _recover(self, now):
         """Čára ztracená: chvíli jet dál, pak couvnout a hledat ve směru, kde byla."""
         lost = now - self.last_seen
-        if self.mode == "sleduje":
+        if self.mode in ("sleduje", "prekazka"):
             self.mode = "drzi"
         if self.mode == "drzi" and lost > LOST_HOLD_S:
             if self.last_dir == 0:
@@ -231,7 +258,10 @@ class LineFollower:
         cv2.line(out, (w // 2, top), (w // 2, bottom), (255, 255, 255), 1)
         for x, y in points:
             cv2.circle(out, (x, y), 6, (0, 0, 255), -1)
-        if self.found:
+        if self.blocked:
+            text = "PREKAZKA ({:.0%}) - {}".format(self.blocked_p, "STOJIM" if self.stop_obstacle else "jen hlasim")
+            color = (0, 0, 255)
+        elif self.found:
             text = "{}  cara: {:+.2f}  rizeni: {:+.2f}  plyn: {:.2f}".format(
                 "AI" if self.detector == "ai" else "KONTRAST", self.error, self.steering, self.throttle)
             color = (0, 255, 0)

@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JetRacer Autopilot</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="logo">JetRacer Autopilot</span>
+  <nav>
+    <a href="#jizda" data-tab="jizda">Jízda</a>
+    <a href="#data" data-tab="data">Data</a>
+    <a href="#labelovani" data-tab="labelovani">Labelování</a>
+    <a href="#trenink" data-tab="trenink">Trénink</a>
+  </nav>
+  <div class="chips">
+    <span class="chip" id="chipConn"><span class="dot"></span><span>Jetson…</span></span>
+    <span class="chip" id="chipFloor"><span class="dot"></span><span>Podlaha: –</span></span>
+    <span class="chip" id="chipTrainer"><span class="dot"></span><span>Trénovací PC: –</span></span>
+  </div>
+</header>
+
+<main>
+<!-- ============================== JÍZDA ============================== -->
+<section id="jizda">
+  <div id="camMsg">Zapínám kameru…</div>
+  <img id="video" alt="">
+  <div id="padStatus" class="ov warning">Připoj ovladač k tomuto počítači a zmáčkni na něm libovolné tlačítko.</div>
+  <div id="obstacleBanner" class="ov hidden">⛔ PŘEKÁŽKA – stojím</div>
+
+  <div id="drivePanel" class="ov">
+    <button id="autoBtn">AUTOPILOT: VYP (Y)</button>
+    <div id="lineState">–</div>
+    <div class="row small" style="margin-top:6px">
+      <select id="detSel" style="flex:1">
+        <option value="kontrast">Detekce: kontrast (CV)</option>
+        <option value="ai">Detekce: AI (LineNet)</option>
+      </select>
+    </div>
+    <div id="aiState" class="small muted" style="margin-top:4px"></div>
+    <label class="check"><input id="lStopObs" type="checkbox"> Zastavit před překážkou (AI)</label>
+    <label class="sl">Rychlost <b id="speedV"></b></label><input id="lSpeed" type="range" min="0" max="0.6" step="0.01">
+    <label class="sl">Citlivost řízení (P) <b id="kpV"></b></label><input id="lKp" type="range" min="0" max="3" step="0.05">
+    <label class="sl">Tlumení (D) <b id="kdV"></b></label><input id="lKd" type="range" min="0" max="0.5" step="0.01">
+    <label class="sl">Kontrast čáry <b id="thrV"></b></label><input id="lThr" type="range" min="5" max="150" step="1">
+    <label class="check"><input id="lInv" type="checkbox"> Otočit směr řízení</label>
+    <label class="check"><input id="lOverlay" type="checkbox"> Ukazovat detekci v obraze</label>
+
+    <div class="panelSec">
+      <div class="row" style="margin-bottom:6px">
+        <b>Sběr dat</b><span class="spacer"></span>
+        <a href="#data" class="small" id="recFloorLink">Podlaha: –</a>
+      </div>
+      <div id="recFloorBar" class="progress" title="Jak daleko je tahle podlaha"><div></div></div>
+      <div id="recFloorText" class="small muted" style="margin:4px 0 8px"></div>
+      <button id="recBtn">⏺ Nahrávat (X)</button>
+      <button id="blockedBtn" title="Drž, když je těsně před autem překážka">Překážka před autem (drž LB)</button>
+      <div id="recNote" class="small muted" style="margin-top:6px"></div>
+    </div>
+  </div>
+
+  <div id="hud" class="ov">
+    <div class="hbar">Zatáčení <div class="cbar"><span class="mid"></span><div id="steerBar"></div></div></div>
+    <div class="hbar">Plyn <div class="cbar"><span class="mid"></span><div id="thrBar"></div></div></div>
+    <div>Rychlost <b id="speed">25 %</b></div>
+    <div>Trim <b id="trim">+0.00</b></div>
+    <div>Odezva <b id="ping">–</b></div>
+    <div>Snímky <b id="fps">–</b></div>
+    <div class="help"><kbd>L páčka</kbd> zatáčení <kbd>RT</kbd>/<kbd>LT</kbd> plyn/couvání <kbd>A</kbd> rychlost
+      <kbd>B</kbd> STOP <kbd>Y</kbd> autopilot <kbd>X</kbd> nahrávat <kbd>LB</kbd> překážka <kbd>D-pad ←→</kbd> trim</div>
+  </div>
+</section>
+
+<!-- ============================== DATA ============================== -->
+<section id="data">
+<div class="page">
+  <h2>Sběr dat</h2>
+  <p class="lead">Na každé podlaze nasbírej snímky (záložka Jízda, tlačítko <kbd>X</kbd>) a pak je zkontroluj v Labelování.
+    Trénovací podlahy síť vidí při tréninku, <b>testovací</b> podlahu nikdy – na ní se měří, jestli AI funguje i na neznámé podlaze.</p>
+
+  <div class="card" style="margin-bottom:12px">
+    <div class="row"><h3 style="margin:0">Celkový stav</h3><span class="spacer"></span>
+      <a class="small" href="/api/dataset.zip" download>Stáhnout dataset (.zip) pro trénink bez připojení</a></div>
+    <div class="meter"><span>Hotové trénovací podlahy</span><div class="progress big"><div id="ovTrain"></div></div><span class="val" id="ovTrainV"></span></div>
+    <div class="meter"><span>Hotová testovací podlaha</span><div class="progress big"><div id="ovTest"></div></div><span class="val" id="ovTestV"></span></div>
+    <div class="meter"><span>Zkontrolované snímky</span><div class="progress big"><div id="ovChecked"></div></div><span class="val" id="ovCheckedV"></span></div>
+    <div id="ovMsg" style="margin-top:10px"></div>
+  </div>
+
+  <div class="cards" id="floorCards"></div>
+
+  <div class="card" id="newFloor">
+    <h3>Nová podlaha</h3>
+    <div class="row">
+      <input id="nfName" type="text" placeholder="např. Kuchyň – dlažba" style="flex:1; min-width:200px">
+      <select id="nfRole"><option value="train">Trénovací</option><option value="test">Testovací (jen měření)</option></select>
+      <button id="nfBtn" class="primary">Přidat a vybrat</button>
+    </div>
+    <p class="small muted" style="margin:8px 0 0">Tip: aspoň 3 trénovací podlahy, ať se hodně liší (světlá, tmavá / vzorovaná, koberec) + 1 testovací.
+      Na každé měň osvětlení, jezdi zatáčky na obě strany a občas vyjeď mimo čáru.</p>
+  </div>
+</div>
+</section>
+
+<!-- ============================== LABELOVÁNÍ ============================== -->
+<section id="labelovani">
+<div class="page">
+  <div class="toolbar">
+    <b id="lCount">…</b>
+    <select id="lFloor"></select>
+    <select id="lFilter">
+      <option value="unchecked">Nezkontrolované</option>
+      <option value="all">Všechny</option>
+      <option value="blocked">S překážkou</option>
+      <option value="noline">Bez čáry</option>
+      <option value="disagree">AI/kontrast se liší od popisku</option>
+    </select>
+    <div style="flex:1; min-width:140px"><div class="progress good"><div id="lProg"></div></div></div>
+    <button id="lCheckPage" class="good" title="Všechny snímky na této stránce označí jako zkontrolované">✓ Celá stránka je správně</button>
+  </div>
+  <p class="small muted" style="margin:8px 0 0">Projeď náhledy – když jsou všechny červené body na čáře a překážky jsou označené, potvrď celou stránku.
+    Špatný snímek otevři kliknutím a oprav.</p>
+  <div id="grid"></div>
+  <div id="pager"><button id="pPrev">←</button><span id="pInfo"></span><button id="pNext">→</button></div>
+</div>
+<div id="editor">
+  <div id="eInfo"></div>
+  <canvas id="big" width="640" height="360"></canvas>
+  <div class="row" style="justify-content:center">
+    <button id="eNoLine">Bez čáry <kbd>N</kbd></button>
+    <button id="eBlocked">Překážka <kbd>P</kbd></button>
+    <button id="eDelete" class="danger">Smazat <kbd>Del</kbd></button>
+    <button id="eSave" class="good">Správně / uložit a další <kbd>Enter</kbd></button>
+    <button id="eClose">Zavřít <kbd>Esc</kbd></button>
+  </div>
+  <div class="help">
+    Klikni na čáru v každém pásu (vodorovné proužky) – bod se přesune tam, kde čára opravdu je.
+    Pravé tlačítko = v tomhle pásu čára není.<br>
+    <kbd>←</kbd>/<kbd>→</kbd> předchozí / další bez uložení. Šedé body = co našel kontrast (CV).
+  </div>
+</div>
+</section>
+
+<!-- ============================== TRÉNINK ============================== -->
+<section id="trenink">
+<div class="page">
+  <h2>Trénink LineNet</h2>
+  <p class="lead">Síť se trénuje na Macu nebo PC s grafikou, Jetson ji pak jen spouští (TensorRT).</p>
+
+  <div class="grid2">
+    <div class="card">
+      <h3>Trénovací počítač</h3>
+      <div id="trainerStatus"></div>
+      <div id="trainerHelp" class="small muted" style="margin-top:8px">
+        Na Macu / PC v adresáři projektu spusť:
+        <pre class="cmd">python training/trainer.py</pre>
+        Jetson si najde sám (musí být ve stejné síti). Když ho nenajde: <code>python training/trainer.py --jetson IP</code>.
+        Instalace viz <code>training/README.md</code>.
+      </div>
+    </div>
+    <div class="card">
+      <h3>Nový trénink</h3>
+      <div id="dataReady"></div>
+      <div class="row" style="margin-top:10px">
+        <label>Epochy <input id="tEpochs" type="number" min="1" max="100" value="25" style="width:70px"></label>
+        <label class="small"><input id="tUnchecked" type="checkbox"> použít i nezkontrolované snímky</label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="tStart" class="primary">▶ Spustit trénink</button>
+        <button id="tCancel" class="danger hidden">Zrušit</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="jobCard" style="margin-top:12px">
+    <div class="row"><h3 style="margin:0">Průběh</h3><span class="spacer"></span><span id="jobEta" class="small muted"></span></div>
+    <div class="phases" id="phases"></div>
+    <div class="progress big"><div id="jobBar"></div></div>
+    <div id="jobMsg" style="margin-top:8px"></div>
+    <div class="grid2" style="margin-top:14px">
+      <div class="chart" id="chartLoss"></div>
+      <div class="chart" id="chartMae"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:12px">
+    <h3>Výsledky posledního tréninku</h3>
+    <div id="metrics" class="muted">Zatím nic.</div>
+  </div>
+
+  <div class="card models" style="margin-top:12px">
+    <div class="row"><h3 style="margin:0">Modely na Jetsonu</h3><span class="spacer"></span>
+      <label class="small">Nahrát .onnx ručně <input id="upFile" type="file" accept=".onnx"></label></div>
+    <div id="modelsTable" style="margin-top:8px"></div>
+  </div>
+</div>
+</section>
+</main>
+
+<script src="/static/js/common.js"></script>
+<script src="/static/js/drive.js"></script>
+<script src="/static/js/data.js"></script>
+<script src="/static/js/label.js"></script>
+<script src="/static/js/train.js"></script>
+</body>
+</html>

@@ -42,7 +42,20 @@ Dataset z Jetsonu → zip → PC; výsledný `.onnx` zpět na Jetson → TensorR
 
 ## Rozhodovací logika (stavový automat)
 `JÍZDA → (značka omezení) POMALU → (STOP) STOP 3 s → JÍZDA`,
-`blokováno → STOP, dokud není volno`, `čára ztracena → hledání (už existuje)`.
+`blokováno → STOP, dokud není volno` (✅ hotovo), `čára ztracena → hledání (už existuje)`,
+`ostrá zatáčka → víceúhlové otočení` (viz níže).
+
+### Ostré zatáčky (užší než poloměr otáčení auta)
+Auto s natáčecími koly (Ackermann) má minimální poloměr otáčení – ostřejší zatáčku na jeden
+zátah neprojede a musí couvnout. Řešení ve stavovém automatu, ne v síti (deterministické, vysvětlitelné):
+1. **Poznat ji dopředu** – LineNet dává polohu čáry v 5 pásech; ze vzdáleného vs. blízkého pásu
+   spočítáme zakřivení. Když je ostřejší, než auto zvládne (práh = změřený min. poloměr), zpomalit
+   a zatočit naplno už na vjezdu.
+2. **Když nestačí** (čára uteče do strany v blízkém pásu, nebo zmizí): *couvnout s koly natočenými
+   na opačnou stranu* (příď se tím stočí k čáře) → *jet vpřed s plným rejdem* → opakovat, dokud čára
+   není zase před autem (tříbodové otočení). Základ už je v `line_follower.py` (stavy `couva`/`hleda`),
+   rozšíříme ho o opakování a ukončení podle polohy čáry místo pevných časů.
+3. **Změřit min. poloměr otáčení** (plný rejd, kruh na zemi) → do prezentace a jako parametr.
 
 ## Metriky (slide „Shrnutí a metriky“)
 - LineNet: MAE polohy čáry, přesnost detekce přítomnosti čáry, accuracy/F1 volno/blokováno – zvlášť na **neviděné podlaze**.
@@ -52,8 +65,8 @@ Dataset z Jetsonu → zip → PC; výsledný `.onnx` zpět na Jetson → TensorR
 ## Harmonogram
 | Dny | Práce |
 |-----|-------|
-| 1 | ~~Repo, úprava struktury~~ ✅, deploy skript, nasazení na Jetson beze změny chování |
-| 2–3 | Nahrávání dat při jízdě s Xboxem (snímek + řízení + tlačítko „blokováno“), sync na PC, sběr na více podlahách |
+| 1 | ✅ Repo, struktura, deploy skript · ✅ aplikace s UI (Jízda/Data/Labelování/Trénink) · ✅ trénovací skript (Mac/PC) · ⏳ nasazení na Jetson |
+| 2–3 | ✅ nahrávání (X, LB = překážka) · sběr na více podlahách |
 | 3–4 | Labelování čáry (předvyplnění z CV + ruční oprava na webu), trénink LineNet na PC, export ONNX→TRT |
 | 5 | Nasazení LineNet, první měření vs. CV |
 | 6–7 | Značky: vytisknout, nafotit, označit (Roboflow / Label Studio), trénink YOLOv8n |

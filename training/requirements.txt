@@ -1,0 +1,10 @@
+# Trénovací počítač (Mac M1 / PC s NVIDIA / Linux). Na Windows s RTX nainstaluj
+# nejdřív PyTorch s CUDA podle https://pytorch.org/get-started/locally/ a pak zbytek.
+torch>=2.1
+torchvision>=0.16
+opencv-python-headless
+numpy
+onnx
+onnxruntime
+matplotlib
+certifi
