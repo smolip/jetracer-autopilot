@@ -20,18 +20,18 @@ import numpy as np
 from linenet_spec import BANDS  # pásy, ve kterých se hledá čára (společné se sítí)
 
 LOST_HOLD_S = 0.25  # jak dlouho po ztrátě čáry ještě jet podle posledního řízení
-# Ztracená čára / zaseknutí: auto si pamatuje posledních HISTORY_S sekund povelů a couvne
-# po své stopě zpátky na místo, kde naposledy dobře jelo po čáře („navrat“). Pak zkusí
-# jet s plným rejdem směrem, kde čára byla („hleda“). Nejvýš MAX_ATTEMPTS pokusů, pak stojí.
+# Ztracená čára: couvnout s koly natočenými OD čáry (příď se tím stočí k ní) a pak jet
+# s plným rejdem K čáře – tříbodové otočení, opakuje se až MAX_ATTEMPTS×, pak auto stojí.
+# Zaseknutí (dává plyn, ale obraz se nemění – stín, překážka): krátce couvnout po vlastní
+# stopě (posledních HISTORY_S s povelů obráceně) a pak hledat čáru stejně jako výš.
 HISTORY_S = 4.0
 GOOD_ERR = 0.5        # „dobrá jízda“ = čára nalezená, odchylka menší než tohle a auto se hýbe
 RETRACE_MIN_S = 0.6   # couvnout aspoň tolik (odlepit se od stínu / překážky)
-RETRACE_MAX_S = 3.0
+RETRACE_MAX_S = 1.0
 MAX_ATTEMPTS = 3
 ATTEMPT_RESET_S = 3.0  # po tolika sekundách dobré jízdy se počet pokusů vynuluje
 STILL_DIFF = 2.0      # změna obrazu mezi snímky (jas 0–255), pod kterou auto „stojí“
 STUCK_S = 1.2         # tak dlouho dává plyn a obraz se nemění → zaseknuté
-# Záloha bez historie (hned po zapnutí): couvnout s koly natočenými od čáry, pak hledat.
 REVERSE_S = 1.2
 SEARCH_S = 1.5
 SCALE = 2          # detekce běží na 2× zmenšeném obraze (rychlost)
@@ -100,6 +100,7 @@ class LineFollower:
         self.last_good_t = 0.0
         self.good_since = None
         self.attempts = 0
+        self.stuck_count = 0
         self.replay = []  # naplánované couvání po stopě: [(do kdy, řízení, plyn)]
         self.still_since = None
         self.motion = None  # jak moc se obraz mění (pohyb auta)
@@ -220,7 +221,10 @@ class LineFollower:
             self._recover(now)
 
         if self.active and self.mode != "navrat":
-            self._check_stuck(now)
+            if self.mode == "sleduje":  # při hledání čáry se zaseknutí nehlídá
+                self._check_stuck(now)
+            else:
+                self.still_since = None
             self._remember(now, dt)
         if self.blocked and self.stop_obstacle:
             self.throttle = 0.0
@@ -254,6 +258,7 @@ class LineFollower:
                 self.good_since = now
             elif now - self.good_since > ATTEMPT_RESET_S:
                 self.attempts = 0
+                self.stuck_count = 0
         else:
             self.good_since = None
 
@@ -294,11 +299,11 @@ class LineFollower:
 
     def _start_retrace(self, now, why):
         """Couvne po své stopě na místo, kde naposledy dobře jelo (obrácené povely z historie)."""
-        if self.attempts >= MAX_ATTEMPTS:
-            self.mode, self.note = "zaseknuto", "Po {} pokusech to vzdávám – postav auto na čáru.".format(MAX_ATTEMPTS)
+        if self.stuck_count >= MAX_ATTEMPTS:
+            self.mode, self.note = "zaseknuto", "Zaseknuté {}× za sebou – postav auto na čáru.".format(MAX_ATTEMPTS)
             self.steering = self.throttle = 0.0
             return
-        self.attempts += 1
+        self.stuck_count += 1
         since = min(self.last_good_t - 0.3, now - RETRACE_MIN_S)
         take = [e for e in self.history if e[0] >= since and e[4]]  # jen úseky, kdy se opravdu jelo
         if not take:  # žádná historie s pohybem → aspoň kousek couvnout rovně
@@ -316,7 +321,7 @@ class LineFollower:
         self.history = [e for e in self.history if e[0] < since]
         self.replay = [(now + t, steer, thr) for t, steer, thr in plan]
         self.mode, self.mode_t = "navrat", now
-        self.note = "{}: couvám {:.1f} s po své stopě (pokus {}/{})".format(why, total, self.attempts, MAX_ATTEMPTS)
+        self.note = "{}: couvám {:.1f} s po své stopě".format(why, total)
         print("Autopilot – " + self.note, flush=True)
 
     def _replay_step(self, now):
@@ -329,7 +334,10 @@ class LineFollower:
         self.prev_t = None
         self.deriv = 0.0
         self.last_seen = now
-        self.mode, self.mode_t = ("sleduje", now) if self.found else ("hleda", now)
+        if self.found:
+            self.mode, self.mode_t = "sleduje", now
+        else:
+            self._start_search(now)
         self.steering = self.throttle = 0.0
 
     def _smooth(self, xs):
@@ -353,31 +361,31 @@ class LineFollower:
         elif p < BLOCKED_OFF:
             self.blocked, self.blocked_count = False, 0
 
+    def _start_search(self, now):
+        """Tříbodové otočení k čáře: nejdřív couvnout s koly od čáry, pak vpřed s plným rejdem k ní."""
+        if self.attempts >= MAX_ATTEMPTS:
+            self.mode, self.note = "zaseknuto", "Čáru jsem {}× nenašel – postav auto na čáru.".format(MAX_ATTEMPTS)
+            self.steering = self.throttle = 0.0
+            return
+        self.attempts += 1
+        if self.last_dir == 0:
+            self.mode, self.mode_t = "hleda", now  # nevíme kam – jen kousek vpřed
+        else:
+            self.mode, self.mode_t = "couva", now
+        self.note = "hledám čáru (pokus {}/{})".format(self.attempts, MAX_ATTEMPTS)
+        print("Autopilot – " + self.note, flush=True)
+
     def _recover(self, now):
-        """Čára ztracená: chvíli jet dál, pak couvnout po stopě a hledat ve směru, kde byla."""
+        """Čára ztracená: chvíli jet dál, pak tříbodovým otočením hledat ve směru, kde byla."""
         lost = now - self.last_seen
         if self.mode in ("sleduje", "prekazka"):
             self.mode = "drzi"
         if self.mode == "drzi" and lost > LOST_HOLD_S:
-            if self.active and self.retrace:
-                self._start_retrace(now, "čára ztracená")
-                if self.mode == "navrat":
-                    self._replay_step(now)
-                    return
-            elif self.last_dir == 0:
-                self.mode = "stoji"
-            else:
-                self.mode, self.mode_t = "couva", now
+            self._start_search(now)
         if self.mode == "couva" and now - self.mode_t > REVERSE_S:
             self.mode, self.mode_t = "hleda", now
         if self.mode == "hleda" and now - self.mode_t > SEARCH_S:
-            if self.active and self.retrace:
-                self._start_retrace(now, "čáru jsem nenašel")  # zpátky a znovu
-                if self.mode == "navrat":
-                    self._replay_step(now)
-                    return
-            else:
-                self.mode = "stoji"  # vzdát to, ať auto neodjede neznámo kam
+            self._start_search(now)  # další pokus (nebo konec)
 
         toward = -self.last_dir  # steering směrem k čáře (záporné = doprava)
         if self.invert:
