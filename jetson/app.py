@@ -13,6 +13,7 @@ Trénink běží na Macu / PC s GPU: python training/trainer.py (Jetson si najde
 import argparse
 import json
 import os
+import signal
 import socket
 import sys
 import threading
@@ -90,6 +91,19 @@ def main():
                          process=app.drive.process,
                          needed=lambda: app.drive.auto or app.drive.recording)
     threading.Thread(target=app.drive.watchdog, daemon=True).start()
+
+    def camera_broken():
+        print("Kamera se opakovaně nedá otevřít – restartuji aplikaci (systemd restartuje i nvargus-daemon).",
+              flush=True)
+        app.drive.stop()
+        os._exit(1)
+    if not args.sim:
+        app.camera.on_broken = camera_broken
+
+    # systemctl stop/restart posílá SIGTERM – ukončit se stejně jako po Ctrl+C (uvolnit kameru)
+    def on_term(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
     # AI model načíst hned (~30 s), ne až při zapnutí AI za jízdy – import torch na tu dobu
     # zpomalí celý server a watchdog by auto zastavil
     linenet.ensure_loaded()
@@ -104,7 +118,8 @@ def main():
         pass
     finally:
         app.drive.stop()
-        print("\nKonec, auto zastaveno.")
+        app.camera.close()
+        print("\nKonec, auto zastaveno, kamera uvolněna.", flush=True)
 
 
 if __name__ == "__main__":

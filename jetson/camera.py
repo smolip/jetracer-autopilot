@@ -10,6 +10,10 @@ import time
 import cv2
 
 CAMERA_IDLE_S = 5.0
+# Když se kamera tolikrát po sobě nedá otevřít, je nejspíš zaseknutý nvargus-daemon
+# (stává se po násilném ukončení procesu, který kameru držel). Aplikace pak skončí
+# a systemd ji spustí znovu – služba před startem restartuje i nvargus-daemon.
+MAX_OPEN_FAILS = 5
 
 
 class Camera:
@@ -34,7 +38,17 @@ class Camera:
         self.error = None
         self.viewers = 0
         self.last_viewer = 0.0
-        threading.Thread(target=self._run, daemon=True).start()
+        self.closing = False
+        self.on_broken = None  # zavolá se, když se kamera opakovaně nedá otevřít
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        """Uvolnit kameru (jinak se nvargus-daemon zasekne a kamera nepůjde otevřít)."""
+        self.closing = True
+        with self.cond:
+            self.cond.notify_all()
+        self.thread.join(timeout=3)
 
     def add_viewer(self):
         with self.cond:
@@ -47,24 +61,31 @@ class Camera:
             self.last_viewer = time.time()
 
     def _wanted(self):
-        return (self.viewers > 0 or time.time() - self.last_viewer < CAMERA_IDLE_S
+        return not self.closing and (self.viewers > 0 or time.time() - self.last_viewer < CAMERA_IDLE_S
                 or (self.needed is not None and self.needed()))
 
     def _run(self):
-        while True:
+        open_fails = 0
+        while not self.closing:
             with self.cond:
-                while not self._wanted():
+                while not self._wanted() and not self.closing:
                     self.cond.wait(1.0)
+            if self.closing:
+                break
             cap = cv2.VideoCapture(self.pipeline, cv2.CAP_GSTREAMER)
             ok, img = cap.read() if cap.isOpened() else (False, None)
             if not ok:
                 cap.release()
+                open_fails += 1
                 with self.cond:
                     self.error = "Kamera je obsazená (zavři notebook, který ji používá) nebo nefunguje."
                     self.cond.notify_all()
                 print(self.error, flush=True)
+                if open_fails >= MAX_OPEN_FAILS and self.on_broken is not None:
+                    self.on_broken()
                 time.sleep(3)
                 continue
+            open_fails = 0
             print("Kamera zapnuta.", flush=True)
             with self.cond:
                 self.error = None

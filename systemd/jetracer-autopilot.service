@@ -5,9 +5,12 @@ After=network-online.target
 [Service]
 User=jetson
 WorkingDirectory=/home/jetson/jetracer-autopilot
+# čerstvý démon kamery – po násilném ukončení procesu s otevřenou kamerou se zasekne
+ExecStartPre=+/bin/systemctl restart nvargus-daemon
 ExecStart=/usr/bin/python3 -u /home/jetson/jetracer-autopilot/jetson/app.py
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target
