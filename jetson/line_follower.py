@@ -20,8 +20,18 @@ import numpy as np
 from linenet_spec import BANDS  # pásy, ve kterých se hledá čára (společné se sítí)
 
 LOST_HOLD_S = 0.25  # jak dlouho po ztrátě čáry ještě jet podle posledního řízení
-# Hledání ztracené čáry: couvnout s koly natočenými od čáry (příď se tím stočí k ní),
-# pak jet pomalu dopředu s plným rejdem směrem, kde byla čára naposledy.
+# Ztracená čára / zaseknutí: auto si pamatuje posledních HISTORY_S sekund povelů a couvne
+# po své stopě zpátky na místo, kde naposledy dobře jelo po čáře („navrat“). Pak zkusí
+# jet s plným rejdem směrem, kde čára byla („hleda“). Nejvýš MAX_ATTEMPTS pokusů, pak stojí.
+HISTORY_S = 4.0
+GOOD_ERR = 0.5        # „dobrá jízda“ = čára nalezená, odchylka menší než tohle a auto se hýbe
+RETRACE_MIN_S = 0.6   # couvnout aspoň tolik (odlepit se od stínu / překážky)
+RETRACE_MAX_S = 3.0
+MAX_ATTEMPTS = 3
+ATTEMPT_RESET_S = 3.0  # po tolika sekundách dobré jízdy se počet pokusů vynuluje
+STILL_DIFF = 2.0      # změna obrazu mezi snímky (jas 0–255), pod kterou auto „stojí“
+STUCK_S = 1.2         # tak dlouho dává plyn a obraz se nemění → zaseknuté
+# Záloha bez historie (hned po zapnutí): couvnout s koly natočenými od čáry, pak hledat.
 REVERSE_S = 1.2
 SEARCH_S = 1.5
 SCALE = 2          # detekce běží na 2× zmenšeném obraze (rychlost)
@@ -41,6 +51,8 @@ class LineFollower:
         self.min_throttle = 0.22  # pod tímhle plynem auto (hlavně s koly na plný rejd) nepojede
         self.ai_smooth = 0.5  # vyhlazení polohy čáry z AI mezi snímky (0 = vůbec, 0.9 = hodně)
         self.ai_prev = None
+        self.retrace = True  # při ztrátě / zaseknutí couvnout po své stopě
+        self.active = False  # nastavuje Drive: True = autopilot opravdu řídí
         self.kp = 1.0
         self.kd = 0.08
         self.contrast = 40  # o kolik musí být čára tmavší než okolí (jas 0-255)
@@ -67,6 +79,7 @@ class LineFollower:
         self.mode = "sleduje"  # sleduje / drzi / couva / hleda / stoji
         self.mode_t = 0.0
         self.error = 0.0
+        self.reset()
 
     def reset(self):
         self.prev_error = 0.0
@@ -78,16 +91,27 @@ class LineFollower:
         self.found = False
         self.line_x = None  # kde byla čára minule (dole, zmenšené px)
         self.last_dir = 0   # kam čára naposledy utíkala: -1 vlevo, +1 vpravo
-        self.mode = "sleduje"  # sleduje / drzi / couva / hleda / stoji / prekazka
+        self.mode = "sleduje"  # sleduje / drzi / navrat / hleda / couva / stoji / zaseknuto / prekazka
         self.mode_t = 0.0
         self.blocked = False
         self.blocked_count = 0
         self.ai_prev = None
+        self.history = []  # [(t, dt, řízení, plyn, hýbe se)] posledních HISTORY_S s
+        self.last_good_t = 0.0
+        self.good_since = None
+        self.attempts = 0
+        self.replay = []  # naplánované couvání po stopě: [(do kdy, řízení, plyn)]
+        self.still_since = None
+        self.motion = None  # jak moc se obraz mění (pohyb auta)
+        self.prev_small = None
+        self.prev_update_t = None
+        self.note = ""  # proč auto zrovna couvá (pro stránku)
 
     def set_params(self, p):
         self.speed = max(0.0, min(0.6, float(p.get("speed", self.speed))))
         self.min_throttle = max(0.0, min(0.5, float(p.get("min_throttle", self.min_throttle))))
         self.ai_smooth = max(0.0, min(0.9, float(p.get("ai_smooth", self.ai_smooth))))
+        self.retrace = bool(p.get("retrace", self.retrace))
         self.kp = max(0.0, min(5.0, float(p.get("kp", self.kp))))
         self.kd = max(0.0, min(1.0, float(p.get("kd", self.kd))))
         self.contrast = int(max(5, min(150, float(p.get("contrast", self.contrast)))))
@@ -177,40 +201,136 @@ class LineFollower:
     def update(self, frame):
         """Zpracuje snímek, spočítá řízení a plyn, vrátí snímek s vyznačenou detekcí."""
         now = time.time()
+        dt = now - self.prev_update_t if self.prev_update_t else 0.0
+        self.prev_update_t = now
+        self._update_motion(frame)
         error, mask, points = self.detect(frame)
         self._update_blocked()
-
-        if error is not None:
-            self.found = True
+        self.found = error is not None
+        if self.found:
             self.error = error
-            self.last_seen = now
-            dt = (now - self.prev_t) if self.prev_t else 0.0
-            if dt > 0:
-                raw = (error - self.prev_error) / dt
-                self.deriv += DERIV_SMOOTH * (raw - self.deriv)
-            self.prev_error = error
-            self.prev_t = now
-            # čára vpravo (error > 0) → zatočit doprava = záporné steering
-            steer = -(self.kp * error + self.kd * self.deriv)
-            if self.invert:
-                steer = -steer
-            self.steering = max(-1.0, min(1.0, steer))
-            # v ostré zatáčce zpomalit
-            # (ne pod min_throttle – jinak se auto v ostré zatáčce zastaví a už se nerozjede)
-            self.throttle = self.speed * (1.0 - 0.5 * min(1.0, abs(error)))
-            if self.speed > 0:
-                self.throttle = max(self.min_throttle, self.throttle)
-            self.mode = "sleduje"
-        else:
-            self.found = False
+
+        if self.mode == "navrat":
+            self._replay_step(now)
+        elif error is not None and self.mode not in ("zaseknuto",):
+            self._follow(error, now)
+        elif error is None:
             self.prev_t = None
             self.deriv = 0.0
             self._recover(now)
 
+        if self.active and self.mode != "navrat":
+            self._check_stuck(now)
+            self._remember(now, dt)
         if self.blocked and self.stop_obstacle:
             self.throttle = 0.0
             self.mode = "prekazka"
         return self._draw(frame, mask, points)
+
+    def _follow(self, error, now):
+        self.last_seen = now
+        dt = (now - self.prev_t) if self.prev_t else 0.0
+        if dt > 0:
+            raw = (error - self.prev_error) / dt
+            self.deriv += DERIV_SMOOTH * (raw - self.deriv)
+        self.prev_error = error
+        self.prev_t = now
+        # čára vpravo (error > 0) → zatočit doprava = záporné steering
+        steer = -(self.kp * error + self.kd * self.deriv)
+        if self.invert:
+            steer = -steer
+        self.steering = max(-1.0, min(1.0, steer))
+        # v ostré zatáčce zpomalit
+        # (ne pod min_throttle – jinak se auto v ostré zatáčce zastaví a už se nerozjede)
+        self.throttle = self.speed * (1.0 - 0.5 * min(1.0, abs(error)))
+        if self.speed > 0:
+            self.throttle = max(self.min_throttle, self.throttle)
+        self.mode = "sleduje"
+        self.note = ""
+        moving = self.motion is None or self.motion > STILL_DIFF
+        if abs(error) < GOOD_ERR and moving:
+            self.last_good_t = now
+            if self.good_since is None:
+                self.good_since = now
+            elif now - self.good_since > ATTEMPT_RESET_S:
+                self.attempts = 0
+        else:
+            self.good_since = None
+
+    # --- pohyb, historie, couvání po stopě ------------------------------------------
+
+    def _update_motion(self, frame):
+        """Odhad, jestli se auto hýbe: jak moc se mění spodní část obrazu (podlaha)."""
+        h = frame.shape[0]
+        small = cv2.cvtColor(cv2.resize(frame[h // 2:], (80, 30), interpolation=cv2.INTER_AREA),
+                             cv2.COLOR_BGR2GRAY)
+        small = cv2.GaussianBlur(small, (3, 3), 0).astype(np.int16)
+        if self.prev_small is not None:
+            d = float(np.abs(small - self.prev_small).mean())
+            self.motion = d if self.motion is None else self.motion + 0.4 * (d - self.motion)
+        self.prev_small = small
+
+    def _remember(self, now, dt):
+        if dt <= 0 or dt > 0.5:
+            return
+        moving = self.motion is not None and self.motion > STILL_DIFF
+        self.history.append((now, dt, self.steering, self.throttle, moving))
+        while self.history and now - self.history[0][0] > HISTORY_S:
+            self.history.pop(0)
+
+    def _check_stuck(self, now):
+        """Dává plyn, ale obraz se nemění → zaseknuté (stín, překážka, malý plyn) → couvnout."""
+        pushing = abs(self.throttle) >= 0.9 * self.min_throttle and self.min_throttle > 0
+        if not pushing or self.motion is None or self.motion > STILL_DIFF or self.blocked:
+            self.still_since = None
+            return
+        if self.still_since is None:
+            self.still_since = now
+        elif now - self.still_since > STUCK_S and self.retrace:
+            self.still_since = None
+            self._start_retrace(now, "zaseknuté")
+            if self.mode == "navrat":
+                self._replay_step(now)  # couvat hned tímhle snímkem
+
+    def _start_retrace(self, now, why):
+        """Couvne po své stopě na místo, kde naposledy dobře jelo (obrácené povely z historie)."""
+        if self.attempts >= MAX_ATTEMPTS:
+            self.mode, self.note = "zaseknuto", "Po {} pokusech to vzdávám – postav auto na čáru.".format(MAX_ATTEMPTS)
+            self.steering = self.throttle = 0.0
+            return
+        self.attempts += 1
+        since = min(self.last_good_t - 0.3, now - RETRACE_MIN_S)
+        take = [e for e in self.history if e[0] >= since and e[4]]  # jen úseky, kdy se opravdu jelo
+        if not take:  # žádná historie s pohybem → aspoň kousek couvnout rovně
+            take = [(now, RETRACE_MIN_S, 0.0, self.min_throttle, True)]
+        total = 0.0
+        plan = []
+        for t, dt, steer, thr, _ in reversed(take):
+            if total >= RETRACE_MAX_S:
+                break
+            total += dt
+            plan.append((total, steer, -max(abs(thr), self.min_throttle)))
+        if total < RETRACE_MIN_S:  # aspoň kousek rovně dozadu
+            total = RETRACE_MIN_S
+            plan.append((total, 0.0, -self.min_throttle))
+        self.history = [e for e in self.history if e[0] < since]
+        self.replay = [(now + t, steer, thr) for t, steer, thr in plan]
+        self.mode, self.mode_t = "navrat", now
+        self.note = "{}: couvám {:.1f} s po své stopě (pokus {}/{})".format(why, total, self.attempts, MAX_ATTEMPTS)
+        print("Autopilot – " + self.note, flush=True)
+
+    def _replay_step(self, now):
+        while self.replay and self.replay[0][0] < now:
+            self.replay.pop(0)
+        if self.replay:
+            _, self.steering, self.throttle = self.replay[0]
+            return
+        # dojeto zpátky: když je čára vidět, jede se dál, jinak ji jít hledat
+        self.prev_t = None
+        self.deriv = 0.0
+        self.last_seen = now
+        self.mode, self.mode_t = ("sleduje", now) if self.found else ("hleda", now)
+        self.steering = self.throttle = 0.0
 
     def _smooth(self, xs):
         """Klouzavý průměr polohy čáry z AI – síť se snímek od snímku trochu chvěje
@@ -234,19 +354,30 @@ class LineFollower:
             self.blocked, self.blocked_count = False, 0
 
     def _recover(self, now):
-        """Čára ztracená: chvíli jet dál, pak couvnout a hledat ve směru, kde byla."""
+        """Čára ztracená: chvíli jet dál, pak couvnout po stopě a hledat ve směru, kde byla."""
         lost = now - self.last_seen
         if self.mode in ("sleduje", "prekazka"):
             self.mode = "drzi"
         if self.mode == "drzi" and lost > LOST_HOLD_S:
-            if self.last_dir == 0:
+            if self.active and self.retrace:
+                self._start_retrace(now, "čára ztracená")
+                if self.mode == "navrat":
+                    self._replay_step(now)
+                    return
+            elif self.last_dir == 0:
                 self.mode = "stoji"
             else:
                 self.mode, self.mode_t = "couva", now
         if self.mode == "couva" and now - self.mode_t > REVERSE_S:
             self.mode, self.mode_t = "hleda", now
         if self.mode == "hleda" and now - self.mode_t > SEARCH_S:
-            self.mode = "stoji"  # vzdát to, ať auto neodjede neznámo kam
+            if self.active and self.retrace:
+                self._start_retrace(now, "čáru jsem nenašel")  # zpátky a znovu
+                if self.mode == "navrat":
+                    self._replay_step(now)
+                    return
+            else:
+                self.mode = "stoji"  # vzdát to, ať auto neodjede neznámo kam
 
         toward = -self.last_dir  # steering směrem k čáře (záporné = doprava)
         if self.invert:
@@ -256,7 +387,7 @@ class LineFollower:
             self.steering, self.throttle = -toward, -move
         elif self.mode == "hleda":
             self.steering, self.throttle = toward, move * 0.8
-        elif self.mode == "stoji":
+        elif self.mode in ("stoji", "zaseknuto"):
             self.steering, self.throttle = 0.0, 0.0
         # "drzi": řízení i plyn zůstávají z posledního snímku s čárou
 
@@ -280,13 +411,14 @@ class LineFollower:
         if self.blocked:
             text = "PREKAZKA ({:.0%}) - {}".format(self.blocked_p, "STOJIM" if self.stop_obstacle else "jen hlasim")
             color = (0, 0, 255)
-        elif self.found:
+        elif self.found and self.mode == "sleduje":
             text = "{}  cara: {:+.2f}  rizeni: {:+.2f}  plyn: {:.2f}".format(
                 "AI" if self.detector == "ai" else "KONTRAST", self.error, self.steering, self.throttle)
             color = (0, 255, 0)
         else:
             text = {"drzi": "CARA ZTRACENA", "couva": "HLEDAM CARU - COUVAM",
-                    "hleda": "HLEDAM CARU", "stoji": "CARA NENALEZENA - STOJIM"}.get(self.mode, "CARA NENALEZENA")
+                    "hleda": "HLEDAM CARU", "stoji": "CARA NENALEZENA - STOJIM",
+                    "navrat": "VRACIM SE PO STOPE", "zaseknuto": "ZASEKNUTO - POSTAV AUTO NA CARU"}.get(self.mode, "CARA NENALEZENA")
             color = (0, 0, 255)
         cv2.putText(out, text, (10, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
         cv2.putText(out, text, (10, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)

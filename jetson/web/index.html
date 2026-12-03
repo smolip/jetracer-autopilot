@@ -41,6 +41,7 @@
     </div>
     <div id="aiState" class="small muted" style="margin-top:4px"></div>
     <label class="check"><input id="lStopObs" type="checkbox"> Zastavit před překážkou (AI)</label>
+    <label class="check" title="Když ztratí čáru nebo se zasekne (dává plyn a nehýbe se), couvne po své stopě na místo, kde naposledy dobře jelo"><input id="lRetrace" type="checkbox"> Při ztrátě / zaseknutí couvnout po stopě</label>
     <label class="sl">Rychlost <b id="speedV"></b></label><input id="lSpeed" type="range" min="0" max="0.6" step="0.01">
     <label class="sl" title="Nejmenší plyn – aby se auto v ostré zatáčce nezastavilo">Min. plyn (rozjezd) <b id="minThrV"></b></label><input id="lMinThr" type="range" min="0" max="0.5" step="0.01">
     <label class="sl" title="Vyhlazení polohy čáry z AI mezi snímky – proti kmitání">Vyhlazení AI <b id="smoothV"></b></label><input id="lSmooth" type="range" min="0" max="0.9" step="0.05">
@@ -70,6 +71,7 @@
     <div>Trim <b id="trim">+0.00</b></div>
     <div>Odezva <b id="ping">–</b></div>
     <div>Snímky <b id="fps">–</b></div>
+    <div title="Jak moc se mění obraz – pod 2 auto považuje za stojící">Pohyb <b id="motion">–</b></div>
     <div class="help"><kbd>L páčka</kbd> zatáčení <kbd>RT</kbd>/<kbd>LT</kbd> plyn/couvání <kbd>A</kbd> rychlost
       <kbd>B</kbd> STOP <kbd>Y</kbd> autopilot <kbd>X</kbd> nahrávat <kbd>LB</kbd> překážka <kbd>D-pad ←→</kbd> trim</div>
   </div>

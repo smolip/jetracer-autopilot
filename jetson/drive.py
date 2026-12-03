@@ -92,6 +92,7 @@ class Drive:
             raw = frame.copy() if record else None  # update() do snímku kreslí
             if not (self.auto or self.overlay or record):
                 return frame
+            self.follower.active = self.auto and not self.stopped  # jen tehdy si pamatuje stopu
             out = self.follower.update(frame)
             if record:
                 f = self.follower
@@ -120,7 +121,9 @@ class Drive:
                     "detector": f.detector, "recording": self.recording, "recorded": self.recorded,
                     "record_note": self.record_note, "blocked_held": self.blocked_held,
                     "blocked": f.blocked, "blocked_p": None if f.blocked_p is None else round(f.blocked_p, 2),
-                    "floor": floor, "fps": round(self.fps, 1), "ai": self.linenet.status()}
+                    "floor": floor, "fps": round(self.fps, 1), "ai": self.linenet.status(),
+                    "note": f.note, "attempts": f.attempts,
+                    "motion": None if f.motion is None else round(f.motion, 1)}
 
     def stop(self):
         with self.lock:
