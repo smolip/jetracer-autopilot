@@ -42,6 +42,8 @@
     <div id="aiState" class="small muted" style="margin-top:4px"></div>
     <label class="check"><input id="lStopObs" type="checkbox"> Zastavit před překážkou (AI)</label>
     <label class="sl">Rychlost <b id="speedV"></b></label><input id="lSpeed" type="range" min="0" max="0.6" step="0.01">
+    <label class="sl" title="Nejmenší plyn – aby se auto v ostré zatáčce nezastavilo">Min. plyn (rozjezd) <b id="minThrV"></b></label><input id="lMinThr" type="range" min="0" max="0.5" step="0.01">
+    <label class="sl" title="Vyhlazení polohy čáry z AI mezi snímky – proti kmitání">Vyhlazení AI <b id="smoothV"></b></label><input id="lSmooth" type="range" min="0" max="0.9" step="0.05">
     <label class="sl">Citlivost řízení (P) <b id="kpV"></b></label><input id="lKp" type="range" min="0" max="3" step="0.05">
     <label class="sl">Tlumení (D) <b id="kdV"></b></label><input id="lKd" type="range" min="0" max="0.5" step="0.01">
     <label class="sl">Kontrast čáry <b id="thrV"></b></label><input id="lThr" type="range" min="5" max="150" step="1">

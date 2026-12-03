@@ -24,7 +24,6 @@ LOST_HOLD_S = 0.25  # jak dlouho po ztrátě čáry ještě jet podle posledníh
 # pak jet pomalu dopředu s plným rejdem směrem, kde byla čára naposledy.
 REVERSE_S = 1.2
 SEARCH_S = 1.5
-MIN_MOVE = 0.15     # nejmenší plyn, se kterým se auto ještě rozjede
 SCALE = 2          # detekce běží na 2× zmenšeném obraze (rychlost)
 DERIV_SMOOTH = 0.3  # vyhlazení derivace (0..1, menší = hladší)
 BG_KERNEL = (61, 1)  # šířka okolí (zmenšené px) – čára musí být užší
@@ -39,6 +38,9 @@ class LineFollower:
     def __init__(self):
         # parametry nastavitelné ze stránky
         self.speed = 0.2
+        self.min_throttle = 0.22  # pod tímhle plynem auto (hlavně s koly na plný rejd) nepojede
+        self.ai_smooth = 0.5  # vyhlazení polohy čáry z AI mezi snímky (0 = vůbec, 0.9 = hodně)
+        self.ai_prev = None
         self.kp = 1.0
         self.kd = 0.08
         self.contrast = 40  # o kolik musí být čára tmavší než okolí (jas 0-255)
@@ -80,9 +82,12 @@ class LineFollower:
         self.mode_t = 0.0
         self.blocked = False
         self.blocked_count = 0
+        self.ai_prev = None
 
     def set_params(self, p):
         self.speed = max(0.0, min(0.6, float(p.get("speed", self.speed))))
+        self.min_throttle = max(0.0, min(0.5, float(p.get("min_throttle", self.min_throttle))))
+        self.ai_smooth = max(0.0, min(0.9, float(p.get("ai_smooth", self.ai_smooth))))
         self.kp = max(0.0, min(5.0, float(p.get("kp", self.kp))))
         self.kd = max(0.0, min(1.0, float(p.get("kd", self.kd))))
         self.contrast = int(max(5, min(150, float(p.get("contrast", self.contrast)))))
@@ -140,6 +145,7 @@ class LineFollower:
             self.ai.ensure_loaded()  # přenačte model, když se na stránce Trénink změnil
         if self.use_ai and self.ai is not None and self.ai.ready():
             xs, _, self.blocked_p = self.ai.predict(frame)
+            xs = self._smooth(xs)
             self.detector = "ai"
         else:
             self.blocked_p = None
@@ -190,7 +196,10 @@ class LineFollower:
                 steer = -steer
             self.steering = max(-1.0, min(1.0, steer))
             # v ostré zatáčce zpomalit
+            # (ne pod min_throttle – jinak se auto v ostré zatáčce zastaví a už se nerozjede)
             self.throttle = self.speed * (1.0 - 0.5 * min(1.0, abs(error)))
+            if self.speed > 0:
+                self.throttle = max(self.min_throttle, self.throttle)
             self.mode = "sleduje"
         else:
             self.found = False
@@ -202,6 +211,16 @@ class LineFollower:
             self.throttle = 0.0
             self.mode = "prekazka"
         return self._draw(frame, mask, points)
+
+    def _smooth(self, xs):
+        """Klouzavý průměr polohy čáry z AI – síť se snímek od snímku trochu chvěje
+        a derivační složka regulátoru by to zesilovala (auto pak kmitá)."""
+        a = self.ai_smooth
+        prev = self.ai_prev
+        if prev is not None and a > 0:
+            xs = [x if x is None or p is None else a * p + (1 - a) * x for x, p in zip(xs, prev)]
+        self.ai_prev = xs
+        return xs
 
     def _update_blocked(self):
         p = self.blocked_p
@@ -232,7 +251,7 @@ class LineFollower:
         toward = -self.last_dir  # steering směrem k čáře (záporné = doprava)
         if self.invert:
             toward = -toward
-        move = max(self.speed, MIN_MOVE)
+        move = max(self.speed, self.min_throttle)
         if self.mode == "couva":
             self.steering, self.throttle = -toward, -move
         elif self.mode == "hleda":

@@ -90,6 +90,9 @@ def main():
                          process=app.drive.process,
                          needed=lambda: app.drive.auto or app.drive.recording)
     threading.Thread(target=app.drive.watchdog, daemon=True).start()
+    # AI model načíst hned (~30 s), ne až při zapnutí AI za jízdy – import torch na tu dobu
+    # zpomalí celý server a watchdog by auto zastavil
+    linenet.ensure_loaded()
     threading.Thread(target=beacon, args=(args.port,), daemon=True).start()
 
     server = Server(("0.0.0.0", args.port), make_handler(app))
