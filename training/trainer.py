@@ -267,6 +267,17 @@ def main():
     args = p.parse_args()
 
     sys.path.insert(0, str(HERE))
+    missing = []
+    for mod, pkg in (("torch", "torch"), ("torchvision", "torchvision"), ("cv2", "opencv-python-headless"),
+                     ("numpy", "numpy"), ("onnx", "onnx"), ("onnxruntime", "onnxruntime"), ("matplotlib", "matplotlib")):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if missing:  # zjistit hned, ne až po půlhodině tréninku při exportu
+        log("Chybí balíčky: {}. Nainstaluj je:".format(", ".join(missing)))
+        log("  {} -m pip install -r {}".format(sys.executable, HERE / "requirements.txt"))
+        sys.exit(1)
     import torch
     import linenet_train as lt
     dev = lt.pick_device(args.device)
