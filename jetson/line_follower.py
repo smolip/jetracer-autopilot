@@ -28,20 +28,23 @@ HISTORY_S = 4.0
 GOOD_ERR = 0.5        # „dobrá jízda“ = čára nalezená, odchylka menší než tohle a auto se hýbe
 RETRACE_MIN_S = 0.6   # couvnout aspoň tolik (odlepit se od stínu / překážky)
 RETRACE_MAX_S = 1.0
-MAX_ATTEMPTS = 3
-ATTEMPT_RESET_S = 3.0  # po tolika sekundách dobré jízdy se počet pokusů vynuluje
-STILL_DIFF = 2.0      # změna obrazu mezi snímky (jas 0–255), pod kterou auto „stojí“
-STUCK_S = 1.2         # tak dlouho dává plyn a obraz se nemění → zaseknuté
-REVERSE_S = 1.2
-SEARCH_S = 1.5
+MAX_ATTEMPTS = 8      # malých posunů při hledání čáry (každý ~1,5 s), pak auto stojí
+FLIP_AFTER = 4        # po tolika neúspěšných posunech zkusit druhou stranu
+MAX_STUCK = 3         # couvnutí kvůli zaseknutí za sebou, pak auto stojí
+RESET_FRAMES = 10     # po tolika snímcích jízdy po čáře (~0,5 s) se počítadla pokusů vynulují
+STILL_DIFF = 1.2      # změna obrazu mezi snímky (jas 0–255), pod kterou auto „stojí“
+                      # (naměřeno: stojí 0,3–0,5, jede 2–5)
+STUCK_S = 1.5         # tak dlouho dává plyn a obraz se nemění → zaseknuté
+REVERSE_S = 0.6   # malý posun dozadu s koly od čáry
+SEARCH_S = 0.9    # malý posun dopředu s plným rejdem k čáře
 SCALE = 2          # detekce běží na 2× zmenšeném obraze (rychlost)
 DERIV_SMOOTH = 0.3  # vyhlazení derivace (0..1, menší = hladší)
 BG_KERNEL = (61, 1)  # šířka okolí (zmenšené px) – čára musí být užší
 MIN_AREA = 0.0015    # nejmenší plocha čáry (podíl oblasti hledání)
 REACH_BOTTOM = 0.6   # čára musí sahat aspoň do 60 % výšky oblasti hledání (blízko auta)
-BLOCKED_ON = 0.6     # pravděpodobnost překážky, od které auto zastaví…
+BLOCKED_ON = 0.7     # pravděpodobnost překážky, od které auto zastaví…
 BLOCKED_OFF = 0.4    # …a pod kterou se zase rozjede (hystereze proti cukání)
-BLOCKED_FRAMES = 2   # kolik snímků po sobě musí překážku hlásit
+BLOCKED_FRAMES = 3   # kolik snímků po sobě musí překážku hlásit
 RESUME_FRAMES = 10   # po zastavení („zaseknuto“) se rozjede, když čáru tolik snímků po sobě vidí
 # Objíždění překážky – manévr podle času (auto nemá enkodéry ani dálkoměr).
 # Fáze: (název, délka v s při „délce objížďky“ 1.0, řízení × strana, plyn × rychlost)
@@ -115,9 +118,10 @@ class LineFollower:
         self.ai_prev = None
         self.history = []  # [(t, dt, řízení, plyn, hýbe se)] posledních HISTORY_S s
         self.last_good_t = 0.0
-        self.good_since = None
         self.attempts = 0
         self.stuck_count = 0
+        self.follow_frames = 0
+        self.search_side = 0
         self.resume_count = 0
         self.avoid_phase = None
         self.avoid_t = 0.0
@@ -346,16 +350,13 @@ class LineFollower:
             self.throttle = max(self.min_throttle, self.throttle)
         self.mode = "sleduje"
         self.note = ""
+        self.follow_frames += 1
+        if self.follow_frames >= RESET_FRAMES:  # zase jede po čáře → hledání se počítá znovu
+            self.attempts = 0
+            self.stuck_count = 0
         moving = self.motion is None or self.motion > STILL_DIFF
         if abs(error) < GOOD_ERR and moving:
             self.last_good_t = now
-            if self.good_since is None:
-                self.good_since = now
-            elif now - self.good_since > ATTEMPT_RESET_S:
-                self.attempts = 0
-                self.stuck_count = 0
-        else:
-            self.good_since = None
 
     # --- pohyb, historie, couvání po stopě ------------------------------------------
 
@@ -394,8 +395,8 @@ class LineFollower:
 
     def _start_retrace(self, now, why):
         """Couvne po své stopě na místo, kde naposledy dobře jelo (obrácené povely z historie)."""
-        if self.stuck_count >= MAX_ATTEMPTS:
-            self.mode, self.note = "zaseknuto", "Zaseknuté {}× za sebou – postav auto na čáru.".format(MAX_ATTEMPTS)
+        if self.stuck_count >= MAX_STUCK:
+            self.mode, self.note = "zaseknuto", "Zaseknuté {}× za sebou – postav auto na čáru.".format(MAX_STUCK)
             self.steering = self.throttle = 0.0
             return
         self.stuck_count += 1
@@ -457,17 +458,21 @@ class LineFollower:
             self.blocked, self.blocked_count = False, 0
 
     def _start_search(self, now):
-        """Tříbodové otočení k čáře: nejdřív couvnout s koly od čáry, pak vpřed s plným rejdem k ní."""
+        """Malý posun k čáře: kousek couvnout s koly od čáry (příď se stočí k ní),
+        pak kousek vpřed s plným rejdem k ní. Opakuje se; po FLIP_AFTER zkusí druhou stranu."""
+        self.follow_frames = 0
         if self.attempts >= MAX_ATTEMPTS:
-            self.mode, self.note = "zaseknuto", "Čáru jsem {}× nenašel – postav auto na čáru.".format(MAX_ATTEMPTS)
+            self.mode, self.note = "zaseknuto", "Čáru jsem nenašel ani po {} pokusech – postav auto na čáru.".format(MAX_ATTEMPTS)
             self.steering = self.throttle = 0.0
             return
+        if self.attempts == 0:
+            self.search_side = self.last_dir or 1
+        elif self.attempts == FLIP_AFTER:
+            self.search_side = -self.search_side  # čára asi utekla na druhou stranu
         self.attempts += 1
-        if self.last_dir == 0:
-            self.mode, self.mode_t = "hleda", now  # nevíme kam – jen kousek vpřed
-        else:
-            self.mode, self.mode_t = "couva", now
-        self.note = "hledám čáru (pokus {}/{})".format(self.attempts, MAX_ATTEMPTS)
+        self.mode, self.mode_t = "couva", now
+        self.note = "hledám čáru {} (pokus {}/{})".format(
+            "vpravo" if self.search_side > 0 else "vlevo", self.attempts, MAX_ATTEMPTS)
         print("Autopilot – " + self.note, flush=True)
 
     def _recover(self, now):
@@ -482,7 +487,7 @@ class LineFollower:
         if self.mode == "hleda" and now - self.mode_t > SEARCH_S:
             self._start_search(now)  # další pokus (nebo konec)
 
-        toward = -self.last_dir  # steering směrem k čáře (záporné = doprava)
+        toward = -(self.search_side or self.last_dir)  # steering směrem k čáře (záporné = doprava)
         if self.invert:
             toward = -toward
         move = max(self.speed, self.min_throttle)
