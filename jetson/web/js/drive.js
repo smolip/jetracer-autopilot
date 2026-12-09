@@ -8,7 +8,7 @@
   let prevButtons = [], inFlight = false, lastOk = 0, active = false;
 
   // --- nastavení autopilota ----------------------------------------------------------
-  const DEFAULTS = { speed: 0.2, min_throttle: 0.22, ai_smooth: 0.5, retrace: true, avoid: false, avoid_side: "left", avoid_scale: 1.0, kp: 1.0, kd: 0.08, contrast: 40, invert: false, overlay: true, ai: false, stop_obstacle: true };
+  const DEFAULTS = { speed: 0.2, min_throttle: 0.22, ai_smooth: 0.5, retrace: true, avoid: false, avoid_side: "auto", avoid_scale: 1.0, kp: 1.0, kd: 0.08, contrast: 40, invert: false, overlay: true, ai: false, stop_obstacle: true };
   const line = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem("line3") || "{}"));
   for (const k in DEFAULTS) if (line[k] === undefined) line[k] = DEFAULTS[k];
   const save = () => localStorage.setItem("line3", JSON.stringify(line));

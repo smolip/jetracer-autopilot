@@ -43,7 +43,7 @@
     <label class="check"><input id="lStopObs" type="checkbox"> Reagovat na překážky (AI)</label>
     <div class="row small" style="margin:4px 0 0 20px">
       <label title="Místo čekání překážku objede a vrátí se na čáru"><input id="lAvoid" type="checkbox"> objet</label>
-      <select id="lAvoidSide" style="padding:2px 6px"><option value="left">vlevo</option><option value="right">vpravo</option></select>
+      <select id="lAvoidSide" style="padding:2px 6px" title="auto = podle toho, kde je v obraze víc volné podlahy; když to nejde, zkusí druhou stranu"><option value="auto">sám vybrat</option><option value="left">vlevo</option><option value="right">vpravo</option></select>
     </div>
     <label class="sl" title="Prodlouží / zkrátí celý manévr objížďky (větší překážka nebo pomalejší jízda = víc)">Délka objížďky <b id="avoidScaleV"></b></label><input id="lAvoidScale" type="range" min="0.3" max="3" step="0.1">
     <label class="check" title="Když ztratí čáru nebo se zasekne (dává plyn a nehýbe se), couvne po své stopě na místo, kde naposledy dobře jelo"><input id="lRetrace" type="checkbox"> Při ztrátě / zaseknutí couvnout po stopě</label>

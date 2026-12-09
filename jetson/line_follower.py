@@ -56,9 +56,13 @@ AVOID_PHASES = [
     ("zpet", 1.4, -1.0, 1.0),    # zatočit zpátky k čáře
     ("hleda", 2.5, -0.5, 0.8),   # mírně k čáře, dokud ji nenajde
 ]
+AVOID_STUCK_S = 0.6     # při vybočování / jízdě kolem se auto nehýbe → asi zeď, zkusit druhou stranu
+AVOID_MIN_DIFF = 0.05   # menší rozdíl volna vlevo/vpravo = nerozhodně → strana, kam se stáčela čára
+FLOOR_DIST = 30         # barevná vzdálenost (Lab) od podlahy, od které pixel „není podlaha“
 AVOID_COOLDOWN_S = 1.5  # po objetí chvíli ignorovat překážky (okraj té objeté bývá ještě vidět)
 AVOID_TEXT = {"ceka": "překážka – čekám, jestli zmizí", "couva": "objíždím – couvám", "ven": "objíždím – vybočuji",
-              "rovne": "objíždím – jedu kolem", "zpet": "objíždím – vracím se k čáře", "hleda": "objíždím – hledám čáru"}
+              "rovne": "objíždím – jedu kolem", "zpet": "objíždím – vracím se k čáře", "hleda": "objíždím – hledám čáru",
+              "vraci": "tudy to nejde – couvám a zkusím druhou stranu"}
 
 
 class LineFollower:
@@ -77,7 +81,7 @@ class LineFollower:
         self.use_ai = False
         self.stop_obstacle = True
         self.avoid = False  # True = překážku objet, False = stát a čekat
-        self.avoid_side = "left"
+        self.avoid_side = "auto"  # auto / left / right
         self.avoid_scale = 1.0
         self.ai = None  # linenet.LineNet, nastaví server
         self.blocked_p = None  # pravděpodobnost překážky z AI (None = neznámá)
@@ -126,6 +130,11 @@ class LineFollower:
         self.avoid_phase = None
         self.avoid_t = 0.0
         self.avoid_done_t = 0.0
+        self.avoid_dir = 1.0     # kam se zrovna objíždí: +1 vlevo, -1 vpravo
+        self.avoid_info = ""     # proč zrovna tahle strana
+        self.avoid_flipped = False
+        self.avoid_fwd = []      # [(řízení, s)] dosavadní jízda vpřed při objížďce (pro couvnutí zpět)
+        self.avoid_back = []     # naplánované couvání před pokusem z druhé strany
         self.replay = []  # naplánované couvání po stopě: [(do kdy, řízení, plyn)]
         self.still_since = None
         self.motion = None  # jak moc se obraz mění (pohyb auta)
@@ -145,7 +154,7 @@ class LineFollower:
         self.use_ai = bool(p.get("ai", self.use_ai))
         self.stop_obstacle = bool(p.get("stop_obstacle", self.stop_obstacle))
         self.avoid = bool(p.get("avoid", self.avoid))
-        if p.get("avoid_side") in ("left", "right"):
+        if p.get("avoid_side") in ("auto", "left", "right"):
             self.avoid_side = p["avoid_side"]
         self.avoid_scale = max(0.3, min(3.0, float(p.get("avoid_scale", self.avoid_scale))))
 
@@ -246,7 +255,7 @@ class LineFollower:
                 and self.mode not in ("objizdi", "zaseknuto")):
             self._start_avoid(now)
         if self.mode == "objizdi":
-            self._avoid_step(now, error)
+            self._avoid_step(now, error, frame, dt)
         elif self.mode == "zaseknuto":
             self._wait_for_line(now, error)
         elif self.mode == "navrat":
@@ -290,10 +299,86 @@ class LineFollower:
     def _start_avoid(self, now):
         self.mode = "objizdi"
         self.avoid_phase, self.avoid_t = 0, now
+        self.avoid_flipped = False
+        self.avoid_fwd, self.avoid_back = [], []
+        self.avoid_info = ""
         self.note = AVOID_TEXT["ceka"]
-        print("Autopilot – překážka, objíždím {}.".format("vlevo" if self.avoid_side == "left" else "vpravo"), flush=True)
+        print("Autopilot – překážka, čekám, jestli zmizí.", flush=True)
 
-    def _avoid_step(self, now, error):
+    def free_sides(self, frame):
+        """Kolik volné podlahy je vlevo a vpravo (0..1). V každém sloupci obrazu se odspodu
+        (od auta) hledá první místo, které není podlaha – liší se barvou od podlahy těsně
+        před autem nebo tam je hrana. Čím výš volno sahá, tím dál je překážka. Kabel se nepočítá."""
+        h = frame.shape[0]
+        top, bottom = int(0.3 * h), int(BANDS[-1][1] * h)
+        small = cv2.resize(frame[top:bottom], (96, 48), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (5, 5), 0)
+        lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+        # barva podlahy těsně před autem, po sloupcích se širokým okolím (objektiv ztmavuje okraje)
+        ref = np.median(lab[-4:], axis=0)
+        ref = np.stack([np.median(ref[max(0, x - 16): x + 16], axis=0) for x in range(ref.shape[0])])
+        dist = np.sqrt(((lab - ref[None]) ** 2).sum(axis=2))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 50, 150) > 0
+        cable = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))) > 25
+        cable = cv2.dilate(cable.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        occ = (((dist > FLOOR_DIST) | edges) & ~cable).astype(np.uint8)
+        occ = cv2.morphologyEx(occ, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))  # pryč kresba podlahy
+        rows = occ[::-1]  # odspodu
+        H, W = occ.shape
+        depth = np.where(rows.any(axis=0), rows.argmax(axis=0), H) / float(H)
+        depth = np.convolve(depth, np.ones(5) / 5, mode="same")
+        # sloupce u středu váží víc – tudy auto při zatáčení projede nejdřív
+        wgt = 1.0 - 0.7 * np.abs(np.arange(W) - (W - 1) / 2.0) / (W / 2.0)
+        left = float((depth * wgt)[: W // 2].sum() / wgt[: W // 2].sum())
+        right = float((depth * wgt)[W // 2:].sum() / wgt[W // 2:].sum())
+        return left, right
+
+    def _choose_side(self, frame):
+        """Na kterou stranu objet: pevně podle nastavení, nebo podle volného místa v obraze."""
+        if self.avoid_side in ("left", "right"):
+            self.avoid_dir = 1.0 if self.avoid_side == "left" else -1.0
+            self.avoid_info = "podle nastavení"
+        else:
+            left, right = self.free_sides(frame)
+            if abs(left - right) >= AVOID_MIN_DIFF:
+                self.avoid_dir = 1.0 if left > right else -1.0
+                why = "víc místa"
+            else:  # nerozhodně → tam, kam se stáčela čára (kratší cesta zpátky)
+                self.avoid_dir = -1.0 if self.last_dir > 0 else 1.0
+                why = "nerozhodně, podle čáry"
+            self.avoid_info = "volno L {:.0%} / P {:.0%}, {}".format(left, right, why)
+        print("Autopilot – objíždím {} ({}).".format(self._side_name(), self.avoid_info), flush=True)
+
+    def _side_name(self):
+        return "vlevo" if self.avoid_dir > 0 else "vpravo"
+
+    def _flip_avoid(self, now):
+        """Tudy to nejde (zeď, další překážka) → couvnout po stejné dráze zpátky a zkusit druhou stranu."""
+        self.avoid_flipped = True
+        self.avoid_back = []
+        t = now
+        for steer, dur in reversed(self.avoid_fwd):  # couvání se stejným rejdem jede po stejném oblouku
+            t += dur
+            self.avoid_back.append((t, steer))
+        self.avoid_fwd = []
+        self.avoid_dir = -self.avoid_dir
+        self.avoid_info = "první strana nešla"
+        self.still_since = None
+        print("Autopilot – tudy to nejde, couvám a objedu {}.".format(self._side_name()), flush=True)
+
+    def _avoid_step(self, now, error, frame, dt):
+        move = max(self.speed, self.min_throttle)
+        if self.avoid_back:  # couvání zpět před pokusem z druhé strany
+            while self.avoid_back and now >= self.avoid_back[0][0]:
+                self.avoid_back.pop(0)
+            if self.avoid_back:
+                self.steering, self.throttle = self.avoid_back[0][1], -move
+                self.note = AVOID_TEXT["vraci"]
+                return
+            self.avoid_phase = [n for n, *_ in AVOID_PHASES].index("ven")
+            self.avoid_t = now
+
         name, dur, steer, thr = AVOID_PHASES[self.avoid_phase]
         elapsed = now - self.avoid_t
         resume = False
@@ -309,26 +394,50 @@ class LineFollower:
             self.blocked, self.blocked_count = False, 0
             if name != "ceka":
                 self.avoid_done_t = now
-            print("Autopilot – objížďka hotová, jedu po čáře.", flush=True)
+            print("Autopilot – objížďka hotová, jedu po čáře." if name != "ceka"
+                  else "Autopilot – překážka zmizela, jedu dál.", flush=True)
             if error is not None:
                 self._follow(error, now)
             return
+
+        # vybočuje / jede kolem, ale nehýbe se nebo je zase před ním překážka → druhá strana
+        if name == "rovne" or (name == "ven" and elapsed > 0.4):  # (časovač běží přes obě fáze)
+            still = self.motion is not None and self.motion < STILL_DIFF
+            self.still_since = (self.still_since or now) if still else None
+            wall = still and now - self.still_since > AVOID_STUCK_S
+            if (wall or (name == "rovne" and self.blocked)):
+                if self.avoid_flipped:
+                    self._give_up_avoid("Překážku jsem neobjel ani z jedné strany – postav auto na čáru.")
+                    return
+                self._flip_avoid(now)
+                self._avoid_step(now, error, frame, dt)
+                return
+        else:
+            self.still_since = None
+
         if elapsed > dur * (1.0 if name == "ceka" else self.avoid_scale):
+            if name == "ceka":
+                self._choose_side(frame)  # auto stojí → obraz je ostrý, rozhodne se teď
             self.avoid_phase += 1
             self.avoid_t = now
             if self.avoid_phase >= len(AVOID_PHASES):
-                self.mode = "zaseknuto"
-                self.note = "Po objetí překážky jsem nenašel čáru – postav auto na čáru."
-                self.steering = self.throttle = 0.0
-                print("Autopilot – " + self.note, flush=True)
+                self._give_up_avoid("Po objetí překážky jsem nenašel čáru – postav auto na čáru.")
                 return
             name, dur, steer, thr = AVOID_PHASES[self.avoid_phase]
-        side = 1.0 if self.avoid_side == "left" else -1.0  # kladné řízení = doleva
+        side = self.avoid_dir  # kladné řízení = doleva
         if self.invert:
             side = -side
         self.steering = steer * side
-        self.throttle = thr * max(self.speed, self.min_throttle)
-        self.note = AVOID_TEXT[name]
+        self.throttle = thr * move
+        if name in ("ven", "rovne") and 0 < dt < 0.5:
+            self.avoid_fwd.append((self.steering, dt))
+        self.note = AVOID_TEXT[name] + ("" if name == "ceka" else " {} ({})".format(self._side_name(), self.avoid_info))
+
+    def _give_up_avoid(self, note):
+        self.mode, self.note = "zaseknuto", note
+        self.steering = self.throttle = 0.0
+        self.avoid_back = []
+        print("Autopilot – " + note, flush=True)
 
     def _follow(self, error, now):
         self.last_seen = now
@@ -527,7 +636,9 @@ class LineFollower:
             text = {"drzi": "CARA ZTRACENA", "couva": "HLEDAM CARU - COUVAM",
                     "hleda": "HLEDAM CARU", "stoji": "CARA NENALEZENA - STOJIM",
                     "navrat": "VRACIM SE PO STOPE", "zaseknuto": "ZASEKNUTO - POSTAV AUTO NA CARU",
-                    "objizdi": "OBJIZDIM PREKAZKU"}.get(self.mode, "CARA NENALEZENA")
+                    "objizdi": "OBJIZDIM PREKAZKU" + ("" if self.avoid_phase == 0 else
+                                                      " " + ("VLEVO" if self.avoid_dir > 0 else "VPRAVO"))
+                    }.get(self.mode, "CARA NENALEZENA")
             color = (0, 0, 255)
         cv2.putText(out, text, (10, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
         cv2.putText(out, text, (10, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)
