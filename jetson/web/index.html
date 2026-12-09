@@ -40,7 +40,12 @@
       </select>
     </div>
     <div id="aiState" class="small muted" style="margin-top:4px"></div>
-    <label class="check"><input id="lStopObs" type="checkbox"> Zastavit před překážkou (AI)</label>
+    <label class="check"><input id="lStopObs" type="checkbox"> Reagovat na překážky (AI)</label>
+    <div class="row small" style="margin:4px 0 0 20px">
+      <label title="Místo čekání překážku objede a vrátí se na čáru"><input id="lAvoid" type="checkbox"> objet</label>
+      <select id="lAvoidSide" style="padding:2px 6px"><option value="left">vlevo</option><option value="right">vpravo</option></select>
+    </div>
+    <label class="sl" title="Prodlouží / zkrátí celý manévr objížďky (větší překážka nebo pomalejší jízda = víc)">Délka objížďky <b id="avoidScaleV"></b></label><input id="lAvoidScale" type="range" min="0.3" max="3" step="0.1">
     <label class="check" title="Když ztratí čáru nebo se zasekne (dává plyn a nehýbe se), couvne po své stopě na místo, kde naposledy dobře jelo"><input id="lRetrace" type="checkbox"> Při ztrátě / zaseknutí couvnout po stopě</label>
     <label class="sl">Rychlost <b id="speedV"></b></label><input id="lSpeed" type="range" min="0" max="0.6" step="0.01">
     <label class="sl" title="Nejmenší plyn – aby se auto v ostré zatáčce nezastavilo">Min. plyn (rozjezd) <b id="minThrV"></b></label><input id="lMinThr" type="range" min="0" max="0.5" step="0.01">

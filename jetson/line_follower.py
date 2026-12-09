@@ -42,6 +42,20 @@ REACH_BOTTOM = 0.6   # čára musí sahat aspoň do 60 % výšky oblasti hledán
 BLOCKED_ON = 0.6     # pravděpodobnost překážky, od které auto zastaví…
 BLOCKED_OFF = 0.4    # …a pod kterou se zase rozjede (hystereze proti cukání)
 BLOCKED_FRAMES = 2   # kolik snímků po sobě musí překážku hlásit
+RESUME_FRAMES = 10   # po zastavení („zaseknuto“) se rozjede, když čáru tolik snímků po sobě vidí
+# Objíždění překážky – manévr podle času (auto nemá enkodéry ani dálkoměr).
+# Fáze: (název, délka v s při „délce objížďky“ 1.0, řízení × strana, plyn × rychlost)
+AVOID_PHASES = [
+    ("ceka", 0.6, 0.0, 0.0),     # překážka zmizí (ruka)? → jet dál
+    ("couva", 0.6, 0.0, -1.0),   # místo na zatočení
+    ("ven", 0.7, 1.0, 1.0),      # vybočit do strany
+    ("rovne", 0.9, 0.0, 1.0),    # podél překážky
+    ("zpet", 1.4, -1.0, 1.0),    # zatočit zpátky k čáře
+    ("hleda", 2.5, -0.5, 0.8),   # mírně k čáře, dokud ji nenajde
+]
+AVOID_COOLDOWN_S = 1.5  # po objetí chvíli ignorovat překážky (okraj té objeté bývá ještě vidět)
+AVOID_TEXT = {"ceka": "překážka – čekám, jestli zmizí", "couva": "objíždím – couvám", "ven": "objíždím – vybočuji",
+              "rovne": "objíždím – jedu kolem", "zpet": "objíždím – vracím se k čáře", "hleda": "objíždím – hledám čáru"}
 
 
 class LineFollower:
@@ -59,6 +73,9 @@ class LineFollower:
         self.invert = False
         self.use_ai = False
         self.stop_obstacle = True
+        self.avoid = False  # True = překážku objet, False = stát a čekat
+        self.avoid_side = "left"
+        self.avoid_scale = 1.0
         self.ai = None  # linenet.LineNet, nastaví server
         self.blocked_p = None  # pravděpodobnost překážky z AI (None = neznámá)
         self.blocked = False
@@ -101,6 +118,10 @@ class LineFollower:
         self.good_since = None
         self.attempts = 0
         self.stuck_count = 0
+        self.resume_count = 0
+        self.avoid_phase = None
+        self.avoid_t = 0.0
+        self.avoid_done_t = 0.0
         self.replay = []  # naplánované couvání po stopě: [(do kdy, řízení, plyn)]
         self.still_since = None
         self.motion = None  # jak moc se obraz mění (pohyb auta)
@@ -119,6 +140,10 @@ class LineFollower:
         self.invert = bool(p.get("invert", self.invert))
         self.use_ai = bool(p.get("ai", self.use_ai))
         self.stop_obstacle = bool(p.get("stop_obstacle", self.stop_obstacle))
+        self.avoid = bool(p.get("avoid", self.avoid))
+        if p.get("avoid_side") in ("left", "right"):
+            self.avoid_side = p["avoid_side"]
+        self.avoid_scale = max(0.3, min(3.0, float(p.get("avoid_scale", self.avoid_scale))))
 
     def detect_contrast(self, frame):
         """Detekce podle kontrastu. Vrací (polohy čáry v pásech -1..1 nebo None, maska).
@@ -211,25 +236,95 @@ class LineFollower:
         if self.found:
             self.error = error
 
-        if self.mode == "navrat":
+        if now - self.avoid_done_t < AVOID_COOLDOWN_S:
+            self.blocked, self.blocked_count = False, 0
+        if (self.active and self.blocked and self.stop_obstacle and self.avoid
+                and self.mode not in ("objizdi", "zaseknuto")):
+            self._start_avoid(now)
+        if self.mode == "objizdi":
+            self._avoid_step(now, error)
+        elif self.mode == "zaseknuto":
+            self._wait_for_line(now, error)
+        elif self.mode == "navrat":
             self._replay_step(now)
-        elif error is not None and self.mode not in ("zaseknuto",):
+        elif error is not None:
             self._follow(error, now)
         elif error is None:
             self.prev_t = None
             self.deriv = 0.0
             self._recover(now)
 
-        if self.active and self.mode != "navrat":
+        if self.active and self.mode not in ("navrat", "objizdi"):
             if self.mode == "sleduje":  # při hledání čáry se zaseknutí nehlídá
                 self._check_stuck(now)
             else:
                 self.still_since = None
             self._remember(now, dt)
-        if self.blocked and self.stop_obstacle:
+        if self.blocked and self.stop_obstacle and self.mode != "objizdi":
             self.throttle = 0.0
             self.mode = "prekazka"
         return self._draw(frame, mask, points)
+
+    def _wait_for_line(self, now, error):
+        """Auto to vzdalo a stojí. Když ho někdo postaví na čáru (vidí ji spolehlivě ~0,5 s),
+        samo se rozjede – bez sahání na ovladač."""
+        self.steering = self.throttle = 0.0
+        if error is not None and abs(error) < GOOD_ERR:
+            self.resume_count += 1
+        else:
+            self.resume_count = 0
+        if self.resume_count >= RESUME_FRAMES:
+            self.resume_count = 0
+            self.attempts = self.stuck_count = 0
+            self.prev_t = None
+            self.deriv = 0.0
+            print("Autopilot – čára zase vidět, jedu dál.", flush=True)
+            self._follow(error, now)
+
+    # --- objíždění překážky ------------------------------------------------------------
+
+    def _start_avoid(self, now):
+        self.mode = "objizdi"
+        self.avoid_phase, self.avoid_t = 0, now
+        self.note = AVOID_TEXT["ceka"]
+        print("Autopilot – překážka, objíždím {}.".format("vlevo" if self.avoid_side == "left" else "vpravo"), flush=True)
+
+    def _avoid_step(self, now, error):
+        name, dur, steer, thr = AVOID_PHASES[self.avoid_phase]
+        elapsed = now - self.avoid_t
+        resume = False
+        if name == "ceka" and not self.blocked and elapsed > 0.2:
+            resume = True  # překážka zmizela sama
+        elif name in ("zpet", "hleda") and error is not None and elapsed > 0.3:
+            resume = True  # čára zase před autem
+        if resume:
+            self.mode, self.note = "sleduje", ""
+            self.avoid_phase = None
+            self.prev_t = None
+            self.deriv = 0.0
+            self.blocked, self.blocked_count = False, 0
+            if name != "ceka":
+                self.avoid_done_t = now
+            print("Autopilot – objížďka hotová, jedu po čáře.", flush=True)
+            if error is not None:
+                self._follow(error, now)
+            return
+        if elapsed > dur * (1.0 if name == "ceka" else self.avoid_scale):
+            self.avoid_phase += 1
+            self.avoid_t = now
+            if self.avoid_phase >= len(AVOID_PHASES):
+                self.mode = "zaseknuto"
+                self.note = "Po objetí překážky jsem nenašel čáru – postav auto na čáru."
+                self.steering = self.throttle = 0.0
+                print("Autopilot – " + self.note, flush=True)
+                return
+            name, dur, steer, thr = AVOID_PHASES[self.avoid_phase]
+        side = 1.0 if self.avoid_side == "left" else -1.0  # kladné řízení = doleva
+        if self.invert:
+            side = -side
+        self.steering = steer * side
+        self.throttle = thr * max(self.speed, self.min_throttle)
+        self.note = AVOID_TEXT[name]
 
     def _follow(self, error, now):
         self.last_seen = now
@@ -416,7 +511,7 @@ class LineFollower:
         cv2.line(out, (w // 2, top), (w // 2, bottom), (255, 255, 255), 1)
         for x, y in points:
             cv2.circle(out, (x, y), 6, (0, 0, 255), -1)
-        if self.blocked:
+        if self.blocked and self.mode != "objizdi":
             text = "PREKAZKA ({:.0%}) - {}".format(self.blocked_p, "STOJIM" if self.stop_obstacle else "jen hlasim")
             color = (0, 0, 255)
         elif self.found and self.mode == "sleduje":
@@ -426,7 +521,8 @@ class LineFollower:
         else:
             text = {"drzi": "CARA ZTRACENA", "couva": "HLEDAM CARU - COUVAM",
                     "hleda": "HLEDAM CARU", "stoji": "CARA NENALEZENA - STOJIM",
-                    "navrat": "VRACIM SE PO STOPE", "zaseknuto": "ZASEKNUTO - POSTAV AUTO NA CARU"}.get(self.mode, "CARA NENALEZENA")
+                    "navrat": "VRACIM SE PO STOPE", "zaseknuto": "ZASEKNUTO - POSTAV AUTO NA CARU",
+                    "objizdi": "OBJIZDIM PREKAZKU"}.get(self.mode, "CARA NENALEZENA")
             color = (0, 0, 255)
         cv2.putText(out, text, (10, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
         cv2.putText(out, text, (10, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)

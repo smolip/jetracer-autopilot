@@ -8,21 +8,23 @@
   let prevButtons = [], inFlight = false, lastOk = 0, active = false;
 
   // --- nastavení autopilota ----------------------------------------------------------
-  const DEFAULTS = { speed: 0.2, min_throttle: 0.22, ai_smooth: 0.5, retrace: true, kp: 1.0, kd: 0.08, contrast: 40, invert: false, overlay: true, ai: false, stop_obstacle: true };
+  const DEFAULTS = { speed: 0.2, min_throttle: 0.22, ai_smooth: 0.5, retrace: true, avoid: false, avoid_side: "left", avoid_scale: 1.0, kp: 1.0, kd: 0.08, contrast: 40, invert: false, overlay: true, ai: false, stop_obstacle: true };
   const line = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem("line3") || "{}"));
   for (const k in DEFAULTS) if (line[k] === undefined) line[k] = DEFAULTS[k];
   const save = () => localStorage.setItem("line3", JSON.stringify(line));
-  for (const [id, key, label] of [["lSpeed", "speed", "speedV"], ["lMinThr", "min_throttle", "minThrV"], ["lSmooth", "ai_smooth", "smoothV"], ["lKp", "kp", "kpV"], ["lKd", "kd", "kdV"], ["lThr", "contrast", "thrV"]]) {
+  for (const [id, key, label] of [["lSpeed", "speed", "speedV"], ["lMinThr", "min_throttle", "minThrV"], ["lSmooth", "ai_smooth", "smoothV"], ["lAvoidScale", "avoid_scale", "avoidScaleV"], ["lKp", "kp", "kpV"], ["lKd", "kd", "kdV"], ["lThr", "contrast", "thrV"]]) {
     const el = $(id);
     el.value = line[key];
     $(label).textContent = line[key];
     el.addEventListener("input", () => { line[key] = parseFloat(el.value); $(label).textContent = el.value; save(); });
   }
-  for (const [id, key] of [["lInv", "invert"], ["lOverlay", "overlay"], ["lStopObs", "stop_obstacle"], ["lRetrace", "retrace"]]) {
+  for (const [id, key] of [["lInv", "invert"], ["lOverlay", "overlay"], ["lStopObs", "stop_obstacle"], ["lRetrace", "retrace"], ["lAvoid", "avoid"]]) {
     const el = $(id);
     el.checked = line[key];
     el.addEventListener("change", () => { line[key] = el.checked; save(); });
   }
+  $("lAvoidSide").value = line.avoid_side;
+  $("lAvoidSide").addEventListener("change", () => { line.avoid_side = $("lAvoidSide").value; save(); });
   $("detSel").value = line.ai ? "ai" : "kontrast";
   $("detSel").addEventListener("change", () => { line.ai = $("detSel").value === "ai"; save(); });
 
@@ -46,14 +48,17 @@
   function showDrive(st) {
     const ls = $("lineState");
     const lost = { drzi: "Čára ztracená", couva: "Hledám čáru – couvám", hleda: "Hledám čáru", stoji: "Čára nenalezena – stojím",
-                   navrat: "Couvám po své stopě", zaseknuto: "Zaseknuté – postav auto na čáru" };
+                   navrat: "Couvám po své stopě", zaseknuto: "Stojím – postav auto na čáru, samo se rozjede",
+                   objizdi: "Objíždím překážku" };
     if (st.blocked) { ls.textContent = "Překážka na trase" + (st.blocked_p != null ? " (" + Math.round(st.blocked_p * 100) + " %)" : ""); ls.style.color = "var(--serious)"; }
-    else if (st.auto && (st.mode === "navrat" || st.mode === "zaseknuto" || st.mode === "hleda")) {
+    else if (st.auto && (st.mode === "navrat" || st.mode === "zaseknuto" || st.mode === "hleda" || st.mode === "objizdi")) {
       ls.textContent = "↩ " + lost[st.mode] + (st.note ? " – " + st.note : ""); ls.style.color = "var(--warning)";
     }
     else if (st.found) { ls.textContent = "✓ Čára: " + (st.error >= 0 ? "+" : "") + st.error.toFixed(2) + (st.detector === "ai" ? " (AI)" : " (kontrast)"); ls.style.color = "var(--text)"; }
     else { ls.textContent = "✕ " + ((st.auto && lost[st.mode]) || "Čára nenalezena"); ls.style.color = "var(--serious)"; }
-    $("obstacleBanner").classList.toggle("hidden", !(st.blocked && st.auto && line.stop_obstacle));
+    const avoiding = st.auto && st.mode === "objizdi";
+    $("obstacleBanner").textContent = avoiding ? "↪ OBJÍŽDÍM PŘEKÁŽKU" : "⛔ PŘEKÁŽKA – stojím";
+    $("obstacleBanner").classList.toggle("hidden", !(avoiding || (st.blocked && st.auto && line.stop_obstacle)));
 
     let t = "";
     const ai = st.ai;
