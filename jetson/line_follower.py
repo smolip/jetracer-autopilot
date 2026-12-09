@@ -56,7 +56,7 @@ AVOID_PHASES = [
     ("zpet", 1.4, -1.0, 1.0),    # zatočit zpátky k čáře
     ("hleda", 2.5, -0.5, 0.8),   # mírně k čáře, dokud ji nenajde
 ]
-AVOID_STUCK_S = 0.6     # při vybočování / jízdě kolem se auto nehýbe → asi zeď, zkusit druhou stranu
+AVOID_STUCK_S = 0.5     # při vybočování / jízdě kolem se auto nehýbe → asi zeď, zkusit druhou stranu
 AVOID_MIN_DIFF = 0.05   # menší rozdíl volna vlevo/vpravo = nerozhodně → strana, kam se stáčela čára
 FLOOR_DIST = 30         # barevná vzdálenost (Lab) od podlahy, od které pixel „není podlaha“
 AVOID_COOLDOWN_S = 1.5  # po objetí chvíli ignorovat překážky (okraj té objeté bývá ještě vidět)
@@ -273,7 +273,7 @@ class LineFollower:
             else:
                 self.still_since = None
             self._remember(now, dt)
-        if self.blocked and self.stop_obstacle and self.mode != "objizdi":
+        if self.blocked and self.stop_obstacle and self.mode not in ("objizdi", "zaseknuto"):
             self.throttle = 0.0
             self.mode = "prekazka"
         return self._draw(frame, mask, points)
@@ -282,7 +282,7 @@ class LineFollower:
         """Auto to vzdalo a stojí. Když ho někdo postaví na čáru (vidí ji spolehlivě ~0,5 s),
         samo se rozjede – bez sahání na ovladač."""
         self.steering = self.throttle = 0.0
-        if error is not None and abs(error) < GOOD_ERR:
+        if error is not None and abs(error) < GOOD_ERR and not self.blocked:  # ne do překážky
             self.resume_count += 1
         else:
             self.resume_count = 0
@@ -400,12 +400,13 @@ class LineFollower:
                 self._follow(error, now)
             return
 
-        # vybočuje / jede kolem, ale nehýbe se nebo je zase před ním překážka → druhá strana
-        if name == "rovne" or (name == "ven" and elapsed > 0.4):  # (časovač běží přes obě fáze)
+        # vybočuje / jede kolem, ale nehýbe se → asi zeď / další překážka → druhá strana
+        # (hlášení „překážka“ z AI se tu nepoužívá – objížděnou překážku auto při vybočení ještě vidí)
+        if name in ("rovne", "zpet") or (name == "ven" and elapsed > 0.25):  # (časovač běží přes fáze)
             still = self.motion is not None and self.motion < STILL_DIFF
             self.still_since = (self.still_since or now) if still else None
             wall = still and now - self.still_since > AVOID_STUCK_S
-            if (wall or (name == "rovne" and self.blocked)):
+            if wall:
                 if self.avoid_flipped:
                     self._give_up_avoid("Překážku jsem neobjel ani z jedné strany – postav auto na čáru.")
                     return
