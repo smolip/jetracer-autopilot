@@ -1,7 +1,7 @@
 # JetRacer Autopilot
 
 Semestrální práce UAI/682. Autonomní jízda Waveshare JetRaceru (Jetson Nano) po čáře
-s neuronovými sítěmi pro rozpoznání trasy, překážek a dopravních značek.
+s neuronovou sítí pro rozpoznání trasy a překážek.
 Plán práce: [PLAN.md](PLAN.md).
 
 ## Jak to funguje
